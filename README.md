@@ -58,7 +58,7 @@ From crates.io:
 
 ```bash
 cargo install fmv-rs
-# or install the prebuilt x86_64 Linux binary
+# or install the prebuilt x86_64 Linux binary (requires cargo-binstall)
 cargo binstall fmv-rs
 ```
 

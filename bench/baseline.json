@@ -1,0 +1,30 @@
+{
+  "date": "2026-12-16",
+  "tool": "fmv",
+  "baseline": "GNU coreutils mv 9.12",
+  "environment": "12-core Linux 7.3.6, source tmpfs, destination btrfs/NVMe",
+  "runs": 5,
+  "warm_cache": true,
+  "scenarios": {
+    "same_fs_rename_5000_files": {
+      "mv_ms": 106.6,
+      "fmv_ms": 99.7,
+      "speedup": 1.07
+    },
+    "cross_fs_1000x4KiB": {
+      "mv_ms": 29.0,
+      "fmv_ms": 19.5,
+      "speedup": 1.49
+    },
+    "cross_fs_256MiB": {
+      "mv_ms": 91.1,
+      "fmv_ms": 83.0,
+      "speedup": 1.1
+    },
+    "cross_fs_tree_100x20": {
+      "mv_ms": 48.3,
+      "fmv_ms": 26.4,
+      "speedup": 1.83
+    }
+  }
+}

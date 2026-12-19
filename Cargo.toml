@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "fmv-rs"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 rust-version = "1.88"
 description = "Fast multi-threaded file mover for Linux"
@@ -28,3 +28,12 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/fmv-v{ version }-x86_64-linux.tar.gz"
+bin-dir = "fmv-v{ version }-x86_64-linux/fmv"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-musl]
+pkg-url = "{ repo }/releases/download/v{ version }/fmv-v{ version }-x86_64-linux-musl.tar.gz"
+bin-dir = "fmv-v{ version }-x86_64-linux-musl/fmv"

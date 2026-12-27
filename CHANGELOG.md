@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions use
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.4] - 2026-12-27
 
 ### Added
 
@@ -24,7 +24,9 @@ All notable changes to this project are documented here. The format follows
   metadata, JSON events, and source removal behave as before.
 - Peak memory for a 100,000-file tree (1000 dirs x 100 files, tmpfs to btrfs)
   dropped from 64.1 MiB to 4.1 MiB; wall time is unchanged there because the
-  destination filesystem is the bottleneck. The 100 dirs x 20 files benchmark
+  destination filesystem is the bottleneck. On a 30,000-file tree (300 dirs x
+  100 files, 30 interleaved runs per binary) the median wall time went from
+  752 ms to 710 ms, while kernel CPU time rose from 1145 ms to 1224 ms. The 100 dirs x 20 files benchmark
   went from 25-28 ms to 19-20 ms on the same machine.
 - `bench/bench.sh` has an opt-in `LARGE_TREE_DIRS`/`LARGE_TREE_FILES` scenario;
   `scripts/stress.sh` adds a `DEPTH` chain (default 300) moved under its

@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions use
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `fmv-core` 0.1.2 (2026-12-27): GNU-style sparse policy. New
+  `types::SparseMode` (`Auto`, `Always`, `Never`), `types::parse_sparse`, and
+  `copy::copy_file_with_sparse`. `Always` turns aligned 4 KiB runs of zero
+  bytes into holes even in dense sources; `Never` writes holes out as allocated
+  zeros. `copy::copy_file` keeps its signature and `Auto` behavior.
+
 ## [0.4.3] - 2026-12-19
 
 ### Added

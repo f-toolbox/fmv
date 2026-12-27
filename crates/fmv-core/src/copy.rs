@@ -8,18 +8,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use crate::fsops::{self, RenameOutcome};
-use crate::types::Preserve;
+use crate::types::{Preserve, SparseMode};
 
 const CHUNK_MIN_SIZE: u64 = 64 * 1024 * 1024;
 const CHUNK_ALIGN: u64 = 1024 * 1024;
 const COPY_BUFFER_SIZE: usize = 1024 * 1024;
 const MAX_COPY_WORKERS: usize = 64;
+const SPARSE_BLOCK_SIZE: u64 = 4096;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub enum CopyOutcome {
     Copied,
     Skipped,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transfer {
+    CopyRange,
+    WriteAll,
+    SkipHoles,
+    SkipZeros,
 }
 
 fn temp_path(destination: &Path) -> io::Result<PathBuf> {
@@ -76,12 +85,39 @@ fn write_all_at(fd: libc::c_int, mut data: &[u8], mut offset: u64) -> io::Result
     Ok(())
 }
 
+fn is_zero_block(data: &[u8]) -> bool {
+    data.iter().all(|&byte| byte == 0)
+}
+
+fn write_nonzero_blocks(fd: libc::c_int, data: &[u8], offset: u64) -> io::Result<()> {
+    let mut index = 0usize;
+    let mut run_start = None;
+    while index < data.len() {
+        let position = offset + index as u64;
+        let block_end = (position / SPARSE_BLOCK_SIZE + 1) * SPARSE_BLOCK_SIZE;
+        let next = index + ((block_end - position) as usize).min(data.len() - index);
+        if is_zero_block(&data[index..next]) {
+            if let Some(start) = run_start.take() {
+                write_all_at(fd, &data[start..index], offset + start as u64)?;
+            }
+        } else if run_start.is_none() {
+            run_start = Some(index);
+        }
+        index = next;
+    }
+    if let Some(start) = run_start {
+        write_all_at(fd, &data[start..], offset + start as u64)?;
+    }
+    Ok(())
+}
+
 fn copy_span(
     source_fd: libc::c_int,
     destination_fd: libc::c_int,
     offset: u64,
     end: u64,
     buffer: &mut [u8],
+    skip_zeros: bool,
 ) -> io::Result<()> {
     let mut position = offset;
     while position < end {
@@ -108,7 +144,11 @@ fn copy_span(
             ));
         }
         let read = read as usize;
-        write_all_at(destination_fd, &buffer[..read], position)?;
+        if skip_zeros {
+            write_nonzero_blocks(destination_fd, &buffer[..read], position)?;
+        } else {
+            write_all_at(destination_fd, &buffer[..read], position)?;
+        }
         position += read as u64;
     }
     Ok(())
@@ -160,24 +200,39 @@ fn copy_fallback(
     destination_fd: libc::c_int,
     offset: u64,
     end: u64,
-    sparse: bool,
+    transfer: Transfer,
 ) -> io::Result<()> {
     let buffer_size = ((end - offset).min(COPY_BUFFER_SIZE as u64)).max(1) as usize;
     let mut buffer = vec![0u8; buffer_size];
+    let skip_zeros = transfer == Transfer::SkipZeros;
 
-    if !sparse {
-        return copy_span(source_fd, destination_fd, offset, end, &mut buffer);
+    if matches!(transfer, Transfer::CopyRange | Transfer::WriteAll) {
+        return copy_span(source_fd, destination_fd, offset, end, &mut buffer, false);
     }
 
     let mut position = offset;
     while position < end {
         match seek_data(source_fd, position, end)? {
             Extent::Data { start, end: finish } => {
-                copy_span(source_fd, destination_fd, start, finish, &mut buffer)?;
+                copy_span(
+                    source_fd,
+                    destination_fd,
+                    start,
+                    finish,
+                    &mut buffer,
+                    skip_zeros,
+                )?;
                 position = finish;
             }
             Extent::Unsupported => {
-                return copy_span(source_fd, destination_fd, position, end, &mut buffer);
+                return copy_span(
+                    source_fd,
+                    destination_fd,
+                    position,
+                    end,
+                    &mut buffer,
+                    skip_zeros,
+                );
             }
             Extent::End => return Ok(()),
         }
@@ -190,11 +245,11 @@ fn copy_range(
     destination_fd: libc::c_int,
     offset: u64,
     length: u64,
-    sparse: bool,
+    transfer: Transfer,
 ) -> io::Result<()> {
     let end = offset + length;
-    if sparse {
-        return copy_fallback(source_fd, destination_fd, offset, end, true);
+    if transfer != Transfer::CopyRange {
+        return copy_fallback(source_fd, destination_fd, offset, end, transfer);
     }
 
     let mut position = offset;
@@ -227,7 +282,7 @@ fn copy_range(
             continue;
         }
         if copy_needs_fallback(&error) {
-            return copy_fallback(source_fd, destination_fd, position, end, sparse);
+            return copy_fallback(source_fd, destination_fd, position, end, transfer);
         }
         return Err(error);
     }
@@ -239,13 +294,13 @@ fn copy_chunks(
     destination_fd: libc::c_int,
     size: u64,
     threads: usize,
-    sparse: bool,
+    transfer: Transfer,
 ) -> io::Result<()> {
     let workers = (threads as u64)
         .min((size / CHUNK_MIN_SIZE).max(1))
         .min(MAX_COPY_WORKERS as u64) as usize;
     if workers <= 1 {
-        return copy_range(source_fd, destination_fd, 0, size, sparse);
+        return copy_range(source_fd, destination_fd, 0, size, transfer);
     }
 
     let rough = size.div_ceil(workers as u64);
@@ -257,7 +312,7 @@ fn copy_chunks(
         while start < size {
             let length = chunk.min(size - start);
             handles.push(
-                scope.spawn(move || copy_range(source_fd, destination_fd, start, length, sparse)),
+                scope.spawn(move || copy_range(source_fd, destination_fd, start, length, transfer)),
             );
             start += chunk;
         }
@@ -287,15 +342,22 @@ fn copy_contents(
     destination: &File,
     meta: &Metadata,
     chunk_threads: usize,
+    sparse: SparseMode,
 ) -> io::Result<()> {
     let size = meta.len();
-    let sparse = meta.blocks().saturating_mul(512) < size;
+    let source_sparse = meta.blocks().saturating_mul(512) < size;
+    let transfer = match (sparse, source_sparse) {
+        (SparseMode::Always, _) => Transfer::SkipZeros,
+        (SparseMode::Auto, true) => Transfer::SkipHoles,
+        (SparseMode::Never, true) => Transfer::WriteAll,
+        (SparseMode::Auto | SparseMode::Never, false) => Transfer::CopyRange,
+    };
     copy_chunks(
         source.as_raw_fd(),
         destination.as_raw_fd(),
         size,
         chunk_threads,
-        sparse,
+        transfer,
     )?;
     destination.set_len(size)
 }
@@ -320,8 +382,9 @@ fn copy_into(
     meta: &Metadata,
     chunk_threads: usize,
     preserve: Preserve,
+    sparse: SparseMode,
 ) -> io::Result<()> {
-    copy_contents(source_file, destination_file, meta, chunk_threads)
+    copy_contents(source_file, destination_file, meta, chunk_threads, sparse)
         .and_then(|()| fsops::apply_fd_meta(destination_file, source_file, meta, preserve))
 }
 
@@ -331,6 +394,24 @@ pub fn copy_file(
     no_clobber: bool,
     chunk_threads: usize,
     preserve: Preserve,
+) -> io::Result<CopyOutcome> {
+    copy_file_with_sparse(
+        source,
+        destination,
+        no_clobber,
+        chunk_threads,
+        preserve,
+        SparseMode::Auto,
+    )
+}
+
+pub fn copy_file_with_sparse(
+    source: &Path,
+    destination: &Path,
+    no_clobber: bool,
+    chunk_threads: usize,
+    preserve: Preserve,
+    sparse: SparseMode,
 ) -> io::Result<CopyOutcome> {
     let source_file = File::open(source)?;
     let meta = source_file.metadata()?;
@@ -356,6 +437,7 @@ pub fn copy_file(
                 &meta,
                 chunk_threads,
                 preserve,
+                sparse,
             ) {
                 drop(destination_file);
                 let _ = fs::remove_file(destination);
@@ -391,6 +473,7 @@ pub fn copy_file(
         &meta,
         chunk_threads,
         preserve,
+        sparse,
     ) {
         drop(destination_file);
         let _ = fs::remove_file(&temp);
@@ -665,6 +748,190 @@ mod tests {
         let mut data = [0u8; 5];
         copied.read_exact(&mut data).unwrap();
         assert_eq!(&data, b"hello");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn supports_holes(dir: &Path) -> bool {
+        let probe = dir.join("probe.bin");
+        let file = File::create(&probe).unwrap();
+        file.set_len(16 * 1024 * 1024).unwrap();
+        drop(file);
+        let sparse = fs::metadata(&probe).unwrap().blocks() * 512 < 16 * 1024 * 1024;
+        fs::remove_file(&probe).unwrap();
+        sparse
+    }
+
+    fn write_dense_with_islands(path: &Path, size: usize) -> Vec<u8> {
+        use std::io::Write;
+
+        let mut data = vec![0u8; size];
+        for (offset, pattern) in [
+            (0usize, b"head".as_slice()),
+            (5 * 1024 * 1024 + 17, b"middle island"),
+            (size - 4096 - 3, b"tail-crossing-block"),
+        ] {
+            data[offset..offset + pattern.len()].copy_from_slice(pattern);
+        }
+        let mut file = File::create(path).unwrap();
+        file.write_all(&data).unwrap();
+        file.sync_all().unwrap();
+        data
+    }
+
+    fn assert_always_creates_holes(name: &str, size: usize, threads: usize) {
+        let dir = temp_dir(name);
+        if !supports_holes(&dir) {
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let source = dir.join("source.bin");
+        let destination = dir.join("destination.bin");
+        let data = write_dense_with_islands(&source, size);
+        let source_meta = fs::metadata(&source).unwrap();
+        if source_meta.blocks() * 512 < size as u64 {
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+
+        assert!(matches!(
+            copy_file_with_sparse(
+                &source,
+                &destination,
+                false,
+                threads,
+                Preserve::all(),
+                SparseMode::Always
+            )
+            .unwrap(),
+            CopyOutcome::Copied
+        ));
+        let meta = fs::metadata(&destination).unwrap();
+        assert_eq!(meta.len(), size as u64);
+        assert!(
+            meta.blocks() * 512 < size as u64,
+            "sparse=always left destination dense: {} blocks",
+            meta.blocks()
+        );
+        assert_eq!(fs::read(&destination).unwrap(), data);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sparse_always_punches_zero_runs_in_dense_source() {
+        assert_always_creates_holes("sparse_always", 16 * 1024 * 1024, 1);
+    }
+
+    #[test]
+    fn sparse_always_punches_zero_runs_with_parallel_chunks() {
+        assert_always_creates_holes(
+            "sparse_always_chunks",
+            CHUNK_MIN_SIZE as usize + 3 * 1024 * 1024,
+            4,
+        );
+    }
+
+    #[test]
+    fn sparse_always_overwrite_creates_holes() {
+        let dir = temp_dir("sparse_always_overwrite");
+        if !supports_holes(&dir) {
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let source = dir.join("source.bin");
+        let destination = dir.join("destination.bin");
+        let size = 8 * 1024 * 1024;
+        let data = write_dense_with_islands(&source, size);
+        fs::write(&destination, vec![0xffu8; size]).unwrap();
+
+        assert!(matches!(
+            copy_file_with_sparse(
+                &source,
+                &destination,
+                false,
+                1,
+                Preserve::all(),
+                SparseMode::Always
+            )
+            .unwrap(),
+            CopyOutcome::Copied
+        ));
+        let meta = fs::metadata(&destination).unwrap();
+        assert!(meta.blocks() * 512 < size as u64);
+        assert_eq!(fs::read(&destination).unwrap(), data);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sparse_never_fills_holes() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = temp_dir("sparse_never");
+        let source = dir.join("source.bin");
+        let destination = dir.join("destination.bin");
+        let size = 16 * 1024 * 1024;
+
+        let mut file = File::create(&source).unwrap();
+        file.set_len(size).unwrap();
+        file.seek(SeekFrom::Start(4096)).unwrap();
+        file.write_all(b"hello").unwrap();
+        file.seek(SeekFrom::Start(size - 100)).unwrap();
+        file.write_all(b"tail").unwrap();
+        drop(file);
+
+        if fs::metadata(&source).unwrap().blocks() * 512 >= size {
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+
+        assert!(matches!(
+            copy_file_with_sparse(
+                &source,
+                &destination,
+                false,
+                4,
+                Preserve::all(),
+                SparseMode::Never
+            )
+            .unwrap(),
+            CopyOutcome::Copied
+        ));
+        let meta = fs::metadata(&destination).unwrap();
+        assert_eq!(meta.len(), size);
+        assert!(
+            meta.blocks() * 512 >= size,
+            "sparse=never left holes: {} blocks",
+            meta.blocks()
+        );
+        assert_eq!(fs::read(&destination).unwrap(), fs::read(&source).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_nonzero_blocks_skips_only_aligned_zero_blocks() {
+        let dir = temp_dir("nonzero_blocks");
+        let path = dir.join("target.bin");
+        let block = SPARSE_BLOCK_SIZE as usize;
+        let offset = 100usize;
+        let total = offset + 3 * block;
+        fs::write(&path, vec![0xffu8; total]).unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+
+        let mut data = vec![0u8; 3 * block];
+        data[10] = 1;
+        data[2 * block] = 2;
+        write_nonzero_blocks(file.as_raw_fd(), &data, offset as u64).unwrap();
+        drop(file);
+
+        let written = fs::read(&path).unwrap();
+        let untouched = |range: std::ops::Range<usize>| written[range].iter().all(|&b| b == 0xff);
+        assert!(untouched(0..offset));
+        assert_eq!(&written[offset..block], &data[..block - offset]);
+        assert!(untouched(block..2 * block), "zero block was written");
+        assert_eq!(
+            &written[2 * block..3 * block],
+            &data[2 * block - offset..3 * block - offset]
+        );
+        assert!(untouched(3 * block..total), "zero tail was written");
         fs::remove_dir_all(dir).unwrap();
     }
 

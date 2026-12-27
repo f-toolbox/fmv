@@ -16,6 +16,14 @@ pub enum BackupControl {
     Numbered,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SparseMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BackupOptions {
     pub control: BackupControl,
@@ -80,6 +88,17 @@ pub fn parse_backup_control(value: &str) -> Result<BackupControl, String> {
     }
 }
 
+pub fn parse_sparse(value: &str) -> Result<SparseMode, String> {
+    match value {
+        "auto" => Ok(SparseMode::Auto),
+        "always" => Ok(SparseMode::Always),
+        "never" => Ok(SparseMode::Never),
+        other => Err(format!(
+            "invalid argument '{other}' for 'sparse': expected auto, always, or never"
+        )),
+    }
+}
+
 pub fn parse_preserve(value: &str) -> Result<Preserve, String> {
     if value.is_empty() {
         return Err("--preserve requires a non-empty attribute list".to_string());
@@ -123,4 +142,29 @@ pub fn resolve_backup(
         suffix = std::ffi::OsStr::from_bytes(b"~").to_os_string();
     }
     Ok(Some(BackupOptions { control, suffix }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sparse_accepts_known_modes() {
+        assert_eq!(parse_sparse("auto"), Ok(SparseMode::Auto));
+        assert_eq!(parse_sparse("always"), Ok(SparseMode::Always));
+        assert_eq!(parse_sparse("never"), Ok(SparseMode::Never));
+        assert_eq!(SparseMode::default(), SparseMode::Auto);
+    }
+
+    #[test]
+    fn parse_sparse_rejects_unknown_modes() {
+        for value in ["", "Auto", "ALWAYS", "yes", "auto ", "sparse"] {
+            assert_eq!(
+                parse_sparse(value),
+                Err(format!(
+                    "invalid argument '{value}' for 'sparse': expected auto, always, or never"
+                ))
+            );
+        }
+    }
 }

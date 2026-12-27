@@ -193,6 +193,9 @@ cargo build --release
 FMV=$PWD/target/release/fmv ./bench/bench.sh
 ```
 
+Set `LARGE_TREE_DIRS=1000` (and optionally `LARGE_TREE_FILES`, default 100) to
+add a 100,000-file cross-filesystem tree scenario.
+
 ### Stability checks
 
 `scripts/stress.sh` moves a generated tree back and forth between two
@@ -203,6 +206,9 @@ leftover temporary files:
 cargo build --release
 FMV=$PWD/target/release/fmv FILES=2000 CYCLES=3 ./scripts/stress.sh
 ```
+
+The generated tree includes a directory chain `DEPTH` levels deep (default 300),
+deeper than the 256-descriptor limit the script sets.
 
 CI also runs a GNU `mv` differential suite and a nightly
 AddressSanitizer/LeakSanitizer pass over a real cross-device tree move.

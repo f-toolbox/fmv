@@ -1149,3 +1149,291 @@ fn preserve_option_can_select_attributes() {
     assert_eq!(get_xattr(&target, "user.fmv_test"), Some(b"hello".to_vec()));
     fs::remove_file(&target).unwrap();
 }
+
+fn snapshot(root: &Path) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(root).unwrap().display().to_string();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let mode = meta.permissions().mode() & 0o7777;
+            if meta.is_symlink() {
+                let link = fs::read_link(&path).unwrap();
+                entries.push(format!("{relative} link {}", link.display()));
+            } else if meta.is_dir() {
+                entries.push(format!("{relative} dir {mode:o} {}", meta.mtime()));
+                pending.push(path);
+            } else {
+                let content = fs::read(&path).unwrap();
+                entries.push(format!(
+                    "{relative} file {mode:o} {} {} {}",
+                    meta.mtime(),
+                    meta.nlink(),
+                    String::from_utf8_lossy(&content)
+                ));
+            }
+        }
+    }
+    entries.sort();
+    entries
+}
+
+fn build_wide_tree(dir: &TestDir) -> PathBuf {
+    let tree = dir.dir("wide");
+    for d in 0..50 {
+        let sub = tree.join(format!("d{d}"));
+        fs::create_dir(&sub).unwrap();
+        for f in 0..100 {
+            let path = sub.join(format!("f{f}"));
+            fs::write(&path, format!("{d}/{f}")).unwrap();
+            set_mtime(&path, 1_500_000_000 + f);
+        }
+        if d % 10 == 0 {
+            symlink(format!("f{d}"), sub.join("link")).unwrap();
+        }
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_450_000_000 + d);
+        File::open(&sub).unwrap().set_modified(time).unwrap();
+    }
+    tree
+}
+
+#[test]
+fn large_tree_moves_identically_across_thread_counts() {
+    let dir = TestDir::new("cross_wide");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+    let target = target_root.join(format!("wide_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&target);
+
+    let mut snapshots = Vec::new();
+    let mut outputs = Vec::new();
+    for threads in ["1", "2", "8", "8"] {
+        let tree = build_wide_tree(&dir);
+        let expected = snapshot(&tree);
+        let output = run(
+            &[
+                "--json",
+                "-j",
+                threads,
+                tree.to_str().unwrap(),
+                target.to_str().unwrap(),
+            ],
+            &dir.path,
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert!(!tree.exists());
+        let moved = snapshot(&target);
+        assert_eq!(moved, expected);
+        assert_eq!(moved.len(), 50 * 100 + 50 + 5);
+        snapshots.push(moved);
+        outputs.push(output.stdout);
+        fs::remove_dir_all(&target).unwrap();
+    }
+    assert!(snapshots.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(outputs.windows(2).all(|pair| pair[0] == pair[1]));
+    let events = String::from_utf8_lossy(&outputs[0]).lines().count();
+    assert_eq!(events, 2);
+}
+
+#[test]
+fn unreadable_files_report_errors_in_stable_order() {
+    let dir = TestDir::new("cross_unreadable");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+    let target = target_root.join(format!("unreadable_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&target);
+
+    let mut reports = Vec::new();
+    for threads in ["1", "8", "8", "8"] {
+        let tree = dir.dir("tree");
+        for d in 0..8 {
+            for f in 0..80 {
+                dir.file(&format!("tree/d{d}/f{f}"), b"data");
+            }
+            let locked = dir.file(&format!("tree/d{d}/locked"), b"secret");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        if File::open(tree.join("d0/locked")).is_ok() {
+            return;
+        }
+
+        let output = run(
+            &[
+                "-j",
+                threads,
+                tree.to_str().unwrap(),
+                target.to_str().unwrap(),
+            ],
+            &dir.path,
+        );
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| line.contains("locked"))
+                .count(),
+            8,
+            "{stderr}"
+        );
+        assert_eq!(
+            snapshot(&target)
+                .iter()
+                .filter(|entry| entry.contains(" file "))
+                .count(),
+            8 * 80
+        );
+        reports.push(stderr);
+
+        fs::remove_dir_all(&tree).unwrap();
+        fs::remove_dir_all(&target).unwrap();
+    }
+    assert!(reports.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+#[test]
+fn read_only_directory_with_many_children_keeps_mode_and_mtime() {
+    let dir = TestDir::new("cross_read_only_many");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+    let target = target_root.join(format!("readonly_many_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&target);
+
+    let tree = dir.dir("tree");
+    let sealed = dir.dir("tree/sealed");
+    for f in 0..200 {
+        dir.file(&format!("tree/sealed/f{f}"), b"x");
+    }
+    dir.file("tree/sealed/inner/deep", b"y");
+    let sealed_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_400_000_000);
+    File::open(&sealed)
+        .unwrap()
+        .set_modified(sealed_time)
+        .unwrap();
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = run(
+        &[tree.to_str().unwrap(), target.to_str().unwrap()],
+        &dir.path,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.lines().all(|line| line.contains("cannot remove")),
+        "{stderr}"
+    );
+
+    let moved = target.join("sealed");
+    let meta = fs::metadata(&moved).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o555);
+    assert_eq!(meta.mtime(), 1_400_000_000);
+    assert_eq!(fs::read_dir(&moved).unwrap().count(), 201);
+    assert_eq!(fs::read(moved.join("inner/deep")).unwrap(), b"y");
+
+    fs::set_permissions(&moved, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(&target).unwrap();
+    if sealed.exists() {
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn hardlink_set_spanning_directories_stays_linked() {
+    let dir = TestDir::new("cross_hardlink_span");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+    let target = target_root.join(format!("link_span_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&target);
+
+    let tree = dir.dir("tree");
+    for d in 0..20 {
+        for f in 0..100 {
+            dir.file(&format!("tree/d{d}/f{f}"), b"filler");
+        }
+    }
+    let first = dir.file("tree/d0/shared", b"shared payload");
+    for d in 1..20 {
+        fs::hard_link(&first, tree.join(format!("d{d}/shared"))).unwrap();
+    }
+    for d in 0..10 {
+        let pair = dir.file(&format!("tree/d{d}/pair"), format!("pair {d}").as_bytes());
+        fs::hard_link(&pair, tree.join(format!("d{}/pair", d + 10))).unwrap();
+    }
+
+    let output = run(
+        &["-j", "8", tree.to_str().unwrap(), target.to_str().unwrap()],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(!tree.exists());
+
+    let inode = fs::metadata(target.join("d0/shared")).unwrap().ino();
+    for d in 0..20 {
+        let meta = fs::metadata(target.join(format!("d{d}/shared"))).unwrap();
+        assert_eq!(meta.ino(), inode, "d{d}/shared is not linked");
+        assert_eq!(meta.nlink(), 20);
+    }
+    for d in 0..10 {
+        let first = fs::metadata(target.join(format!("d{d}/pair"))).unwrap();
+        let second = fs::metadata(target.join(format!("d{}/pair", d + 10))).unwrap();
+        assert_eq!(first.ino(), second.ino(), "pair {d} is not linked");
+        assert_eq!(first.nlink(), 2);
+    }
+    assert_eq!(
+        fs::read(target.join("d7/shared")).unwrap(),
+        b"shared payload"
+    );
+    fs::remove_dir_all(&target).unwrap();
+}
+
+#[test]
+fn deep_tree_moves_under_low_descriptor_limit() {
+    let dir = TestDir::new("cross_deep");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+    let target = target_root.join(format!("deep_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&target);
+
+    let tree = dir.dir("deep");
+    let mut leaf = tree.clone();
+    for _ in 0..400 {
+        leaf.push("d");
+    }
+    fs::create_dir_all(&leaf).unwrap();
+    fs::write(leaf.join("leaf"), b"bottom").unwrap();
+
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -n 64 && exec \"$0\" \"$@\"")
+        .arg(env!("CARGO_BIN_EXE_fmv"))
+        .arg(&tree)
+        .arg(&target)
+        .current_dir(&dir.path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!tree.exists());
+
+    let mut moved = target.clone();
+    for _ in 0..400 {
+        moved.push("d");
+    }
+    assert_eq!(fs::read(moved.join("leaf")).unwrap(), b"bottom");
+    fs::remove_dir_all(&target).unwrap();
+}

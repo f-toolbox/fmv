@@ -14,6 +14,30 @@ All notable changes to this project are documented here. The format follows
   bytes into holes even in dense sources; `Never` writes holes out as allocated
   zeros. `copy::copy_file` keeps its signature and `Auto` behavior.
 
+### Changed
+
+- Cross-device directory moves stream file jobs to the worker pool through a
+  bounded queue while the tree is walked, instead of planning the whole tree
+  first. Destination directories are created before their children are queued,
+  each directory is read and closed before descending, and copy errors keep
+  walk order. Hard links, last-operand-wins for duplicate basenames, directory
+  metadata, JSON events, and source removal behave as before.
+- Peak memory for a 100,000-file tree (1000 dirs x 100 files, tmpfs to btrfs)
+  dropped from 64.1 MiB to 4.1 MiB; wall time is unchanged there because the
+  destination filesystem is the bottleneck. The 100 dirs x 20 files benchmark
+  went from 25-28 ms to 19-20 ms on the same machine.
+- `bench/bench.sh` has an opt-in `LARGE_TREE_DIRS`/`LARGE_TREE_FILES` scenario;
+  `scripts/stress.sh` adds a `DEPTH` chain (default 300) moved under its
+  256-descriptor limit.
+
+### Fixed
+
+- Moving a directory tree deeper than the open file limit across filesystems
+  failed with `Too many open files`; the walk no longer keeps one directory
+  handle open per level.
+- A 100,000-file cross-device tree move aborted with a failed allocation under
+  the stress script's 256 MiB virtual memory limit.
+
 ## [0.4.3] - 2026-12-19
 
 ### Added

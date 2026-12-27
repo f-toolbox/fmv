@@ -1,11 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{Scope, ScopedJoinHandle};
 
 use serde_json::json;
 
@@ -40,17 +41,6 @@ struct FileJob {
 enum DestKind {
     File,
     Dir,
-}
-
-#[derive(Default)]
-struct Plan {
-    dirs: Vec<DirJob>,
-    files: Vec<FileJob>,
-    destinations: HashMap<PathBuf, DestKind>,
-    hardlinks: HashMap<(u64, u64), PathBuf>,
-    failed_tops: HashSet<usize>,
-    errors: Vec<String>,
-    preserve_mode: bool,
 }
 
 #[derive(Default)]
@@ -591,7 +581,6 @@ fn move_across_filesystems(
     stats: &mut Stats,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut plan = Plan::default();
     let mut failed = vec![false; cross_items.len()];
     let mut ready = vec![false; cross_items.len()];
 
@@ -641,64 +630,46 @@ fn move_across_filesystems(
         }
     }
 
-    plan.preserve_mode = options.preserve.mode;
-    for (top, &index) in cross_items.iter().enumerate() {
-        if !ready[top] {
-            continue;
-        }
-        let item = &items[index];
-        if let Err(error) = plan.entry(&item.source, &item.destination, top) {
-            failed[top] = true;
-            errors.push(error);
-        }
-    }
-
-    for &top in &plan.failed_tops {
-        failed[top] = true;
-    }
-
-    let total_files = plan.files.len();
-    let chunk_threads = if total_files == 1 { options.threads } else { 1 };
-
-    let mut regular = Vec::new();
-    let mut hardlinks = Vec::new();
-    for job in plan.files {
-        if job.hardlink_to.is_some()
-            && options.preserve.links
-            && options.overwrite == Overwrite::Force
-            && !options.update
-        {
-            hardlinks.push(job);
-        } else {
-            regular.push(job);
-        }
-    }
-
-    let groups = group_by_destination(regular);
-    let results = parallel_collect(&groups, options.threads, |group| {
-        group
-            .iter()
-            .map(|job| copy_file_job(job, options, chunk_threads))
-            .collect::<Vec<_>>()
-    });
-
-    for (_, group_results) in results {
-        for result in group_results {
-            if let Err((top, error)) = result {
+    let mut walker = Walker::new(options, cross_items.len());
+    let copy = |job: &FileJob, chunk_threads: usize| {
+        copy_file_job(job, options, chunk_threads).map(|_| ())
+    };
+    let (top_errors, copy_errors) = run_pipeline(options.threads, &copy, |pipeline| {
+        let mut top_errors = Vec::new();
+        for (top, &index) in cross_items.iter().enumerate() {
+            if !ready[top] || walker.stopped {
+                continue;
+            }
+            let item = &items[index];
+            if let Err(error) = walker.entry(pipeline, &item.source, &item.destination, top) {
                 failed[top] = true;
-                errors.push(error);
+                top_errors.push(error);
             }
         }
+        let chunk_threads = if walker.jobs == 1 { options.threads } else { 1 };
+        (top_errors, chunk_threads)
+    });
+    errors.extend(top_errors);
+
+    for (top, walk_failed) in walker.failed.iter().enumerate() {
+        if *walk_failed {
+            failed[top] = true;
+        }
     }
 
-    for job in &hardlinks {
+    for (_, (top, error)) in copy_errors {
+        failed[top] = true;
+        errors.push(error);
+    }
+
+    for job in &walker.deferred {
         if let Err((top, error)) = hardlink_file_job(job) {
             failed[top] = true;
             errors.push(error);
         }
     }
 
-    for job in plan.dirs.iter().rev() {
+    for job in walker.dirs.iter().rev() {
         if job.created
             && let Err(error) =
                 fsops::apply_dir_meta(&job.source, &job.destination, &job.meta, options.preserve)
@@ -712,7 +683,7 @@ fn move_across_filesystems(
         }
     }
 
-    for job in plan.dirs.iter().rev() {
+    for job in walker.dirs.iter().rev() {
         match fs::remove_dir(&job.source) {
             Ok(()) => {}
             Err(error)
@@ -731,7 +702,7 @@ fn move_across_filesystems(
         }
     }
 
-    errors.extend(plan.errors);
+    errors.extend(walker.errors);
 
     for (top, &index) in cross_items.iter().enumerate() {
         if ready[top] && !failed[top] {
@@ -740,23 +711,6 @@ fn move_across_filesystems(
     }
 
     errors
-}
-
-fn group_by_destination(files: Vec<FileJob>) -> Vec<Vec<FileJob>> {
-    let mut groups: Vec<Vec<FileJob>> = Vec::new();
-    let mut group_index: HashMap<PathBuf, usize> = HashMap::new();
-
-    for job in files {
-        match group_index.get(&job.destination) {
-            Some(&index) => groups[index].push(job),
-            None => {
-                group_index.insert(job.destination.clone(), groups.len());
-                groups.push(vec![job]);
-            }
-        }
-    }
-
-    groups
 }
 
 fn copy_file_job(
@@ -827,16 +781,110 @@ fn hardlink_file_job(job: &FileJob) -> Result<usize, (usize, String)> {
     }
 }
 
-impl Plan {
-    fn entry(&mut self, source: &Path, destination: &Path, top: usize) -> Result<(), String> {
+struct TopDestination {
+    kind: DestKind,
+    group: Option<usize>,
+}
+
+struct FileIdentity {
+    key: (u64, u64),
+    nlink: u64,
+}
+
+impl FileIdentity {
+    fn of(meta: &Metadata) -> Self {
+        Self {
+            key: (meta.dev(), meta.ino()),
+            nlink: meta.nlink(),
+        }
+    }
+}
+
+enum Child {
+    Dir {
+        source: PathBuf,
+        destination: PathBuf,
+        meta: Metadata,
+    },
+    File {
+        source: PathBuf,
+        destination: PathBuf,
+        identity: FileIdentity,
+    },
+    Symlink {
+        source: PathBuf,
+        destination: PathBuf,
+    },
+    Failed(String),
+}
+
+struct Walker<'a> {
+    options: &'a Options,
+    tops: HashMap<PathBuf, TopDestination>,
+    hardlinks: HashMap<(u64, u64), PathBuf>,
+    dirs: Vec<DirJob>,
+    deferred: Vec<FileJob>,
+    errors: Vec<String>,
+    failed: Vec<bool>,
+    jobs: usize,
+    stopped: bool,
+}
+
+type CopyPipeline<'scope, 'env> = Pipeline<'scope, 'env, FileJob, (usize, String)>;
+
+impl<'a> Walker<'a> {
+    fn new(options: &'a Options, tops: usize) -> Self {
+        Self {
+            options,
+            tops: HashMap::new(),
+            hardlinks: HashMap::new(),
+            dirs: Vec::new(),
+            deferred: Vec::new(),
+            errors: Vec::new(),
+            failed: vec![false; tops],
+            jobs: 0,
+            stopped: false,
+        }
+    }
+
+    fn entry(
+        &mut self,
+        pipeline: &mut CopyPipeline<'_, '_>,
+        source: &Path,
+        destination: &Path,
+        top: usize,
+    ) -> Result<(), String> {
         let meta = fs::symlink_metadata(source)
             .map_err(|error| format!("cannot stat '{}': {}", source.display(), error))?;
 
-        if meta.is_symlink() {
-            return self.file(source, destination, top, true, None);
-        }
-        if meta.is_file() {
-            return self.file(source, destination, top, false, Some(&meta));
+        if meta.is_symlink() || meta.is_file() {
+            match self.tops.get(destination).map(|existing| existing.kind) {
+                Some(DestKind::Dir) => {
+                    return Err(format!(
+                        "cannot overwrite directory '{}' with non-directory '{}'",
+                        destination.display(),
+                        source.display()
+                    ));
+                }
+                Some(DestKind::File) => {
+                    if !pipeline.drain() {
+                        self.stopped = true;
+                        return Ok(());
+                    }
+                }
+                None => {
+                    self.tops.insert(
+                        destination.to_path_buf(),
+                        TopDestination {
+                            kind: DestKind::File,
+                            group: None,
+                        },
+                    );
+                }
+            }
+            let identity = meta.is_file().then(|| FileIdentity::of(&meta));
+            self.queue_file(pipeline, source, destination, top, identity, true);
+            return Ok(());
         }
         if !meta.is_dir() {
             return Err(format!(
@@ -845,64 +893,7 @@ impl Plan {
             ));
         }
 
-        self.directory(source, destination, meta, top)
-    }
-
-    fn fail(&mut self, top: usize, error: String) {
-        self.failed_tops.insert(top);
-        self.errors.push(error);
-    }
-
-    fn file(
-        &mut self,
-        source: &Path,
-        destination: &Path,
-        top: usize,
-        symlink: bool,
-        meta: Option<&Metadata>,
-    ) -> Result<(), String> {
-        if self.destinations.get(destination) == Some(&DestKind::Dir) {
-            return Err(format!(
-                "cannot overwrite directory '{}' with non-directory '{}'",
-                destination.display(),
-                source.display()
-            ));
-        }
-        self.destinations
-            .insert(destination.to_path_buf(), DestKind::File);
-
-        let hardlink_to = match meta {
-            Some(meta) if !symlink && meta.nlink() > 1 => {
-                let key = (meta.dev(), meta.ino());
-                match self.hardlinks.get(&key) {
-                    Some(first) => Some(first.clone()),
-                    None => {
-                        self.hardlinks.insert(key, destination.to_path_buf());
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
-
-        self.files.push(FileJob {
-            source: source.to_path_buf(),
-            destination: destination.to_path_buf(),
-            symlink,
-            hardlink_to,
-            top,
-        });
-        Ok(())
-    }
-
-    fn directory(
-        &mut self,
-        source: &Path,
-        destination: &Path,
-        meta: Metadata,
-        top: usize,
-    ) -> Result<(), String> {
-        match self.destinations.get(destination) {
+        match self.tops.get(destination).map(|existing| existing.kind) {
             Some(DestKind::Dir) => {
                 return Err(format!(
                     "cannot move '{}' to '{}': Directory not empty",
@@ -919,21 +910,96 @@ impl Plan {
             }
             None => {}
         }
-        self.destinations
-            .insert(destination.to_path_buf(), DestKind::Dir);
+        self.tops.insert(
+            destination.to_path_buf(),
+            TopDestination {
+                kind: DestKind::Dir,
+                group: None,
+            },
+        );
+        if let Err(error) = self.create_directory(source, destination, meta, top) {
+            self.tops.remove(destination);
+            return Err(error);
+        }
+        self.walk_directory(pipeline, source, destination, top)
+    }
 
-        let created =
-            match fsops::create_dir(destination, self.preserve_mode.then_some(meta.mode())) {
-                Ok(created) => created,
-                Err(error) => {
-                    self.destinations.remove(destination);
-                    return Err(format!(
-                        "cannot create directory '{}': {}",
-                        destination.display(),
-                        error
-                    ));
-                }
-            };
+    fn fail(&mut self, top: usize, error: String) {
+        self.failed[top] = true;
+        self.errors.push(error);
+    }
+
+    fn queue_file(
+        &mut self,
+        pipeline: &mut CopyPipeline<'_, '_>,
+        source: &Path,
+        destination: &Path,
+        top: usize,
+        identity: Option<FileIdentity>,
+        top_level: bool,
+    ) {
+        let symlink = identity.is_none();
+        let hardlink_to = identity.and_then(|identity| {
+            if let Some(first) = self.hardlinks.get(&identity.key) {
+                return Some(first.clone());
+            }
+            if identity.nlink > 1 {
+                self.hardlinks
+                    .insert(identity.key, destination.to_path_buf());
+            }
+            None
+        });
+
+        let deferred = hardlink_to.is_some()
+            && self.options.preserve.links
+            && self.options.overwrite == Overwrite::Force
+            && !self.options.update;
+        let job = FileJob {
+            source: source.to_path_buf(),
+            destination: destination.to_path_buf(),
+            symlink,
+            hardlink_to,
+            top,
+        };
+        let sequence = self.jobs;
+        self.jobs += 1;
+
+        if deferred {
+            self.deferred.push(job);
+            return;
+        }
+
+        let group = if top_level {
+            match self.tops.get_mut(destination) {
+                Some(existing) => *existing.group.get_or_insert(sequence),
+                None => sequence,
+            }
+        } else {
+            sequence
+        };
+        if !pipeline.submit((group, sequence), job) {
+            self.stopped = true;
+        }
+    }
+
+    fn create_directory(
+        &mut self,
+        source: &Path,
+        destination: &Path,
+        meta: Metadata,
+        top: usize,
+    ) -> Result<(), String> {
+        let created = fsops::create_dir(
+            destination,
+            self.options.preserve.mode.then_some(meta.mode()),
+        )
+        .map_err(|error| {
+            format!(
+                "cannot create directory '{}': {}",
+                destination.display(),
+                error
+            )
+        })?;
 
         self.dirs.push(DirJob {
             source: source.to_path_buf(),
@@ -942,82 +1008,45 @@ impl Plan {
             created,
             top,
         });
+        Ok(())
+    }
 
-        let entries = fs::read_dir(source)
-            .map_err(|error| format!("cannot read directory '{}': {}", source.display(), error))?;
+    fn walk_directory(
+        &mut self,
+        pipeline: &mut CopyPipeline<'_, '_>,
+        source: &Path,
+        destination: &Path,
+        top: usize,
+    ) -> Result<(), String> {
+        let children = read_children(source, destination)?;
 
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    self.fail(
-                        top,
-                        format!("cannot read directory '{}': {}", source.display(), error),
-                    );
-                    continue;
-                }
-            };
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(error) => {
-                    self.fail(
-                        top,
-                        format!("cannot stat '{}': {}", entry.path().display(), error),
-                    );
-                    continue;
-                }
-            };
-            let child_source = entry.path();
-            let child_destination = destination.join(entry.file_name());
-
-            if file_type.is_dir() {
-                let child_meta = match entry.metadata() {
-                    Ok(meta) => meta,
-                    Err(error) => {
-                        self.fail(
-                            top,
-                            format!("cannot stat '{}': {}", child_source.display(), error),
-                        );
-                        continue;
+        for child in children {
+            if self.stopped {
+                break;
+            }
+            match child {
+                Child::Dir {
+                    source,
+                    destination,
+                    meta,
+                } => {
+                    let result = self
+                        .create_directory(&source, &destination, meta, top)
+                        .and_then(|()| self.walk_directory(pipeline, &source, &destination, top));
+                    if let Err(error) = result {
+                        self.fail(top, error);
                     }
-                };
-                if let Err(error) =
-                    self.directory(&child_source, &child_destination, child_meta, top)
-                {
-                    self.fail(top, error);
                 }
-            } else if file_type.is_file() {
-                let child_meta = match entry.metadata() {
-                    Ok(meta) => meta,
-                    Err(error) => {
-                        self.fail(
-                            top,
-                            format!("cannot stat '{}': {}", child_source.display(), error),
-                        );
-                        continue;
-                    }
-                };
-                if let Err(error) = self.file(
-                    &child_source,
-                    &child_destination,
-                    top,
-                    false,
-                    Some(&child_meta),
-                ) {
-                    self.fail(top, error);
-                }
-            } else if file_type.is_symlink() {
-                if let Err(error) = self.file(&child_source, &child_destination, top, true, None) {
-                    self.fail(top, error);
-                }
-            } else {
-                self.fail(
-                    top,
-                    format!(
-                        "cannot move '{}': unsupported file type",
-                        child_source.display()
-                    ),
-                );
+                Child::File {
+                    source,
+                    destination,
+                    identity,
+                } => self.queue_file(pipeline, &source, &destination, top, Some(identity), false),
+                Child::Symlink {
+                    source,
+                    destination,
+                } => self.queue_file(pipeline, &source, &destination, top, None, false),
+                Child::Failed(error) => self.fail(top, error),
             }
         }
 
@@ -1025,37 +1054,289 @@ impl Plan {
     }
 }
 
-fn parallel_collect<T, R, F>(items: &[T], threads: usize, handler: F) -> Vec<(usize, R)>
-where
-    T: Sync,
-    R: Send,
-    F: Fn(&T) -> R + Sync,
-{
-    if items.is_empty() {
-        return Vec::new();
+fn read_children(source: &Path, destination: &Path) -> Result<Vec<Child>, String> {
+    let entries = fs::read_dir(source)
+        .map_err(|error| format!("cannot read directory '{}': {}", source.display(), error))?;
+
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                children.push(Child::Failed(format!(
+                    "cannot read directory '{}': {}",
+                    source.display(),
+                    error
+                )));
+                continue;
+            }
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                children.push(Child::Failed(format!(
+                    "cannot stat '{}': {}",
+                    entry.path().display(),
+                    error
+                )));
+                continue;
+            }
+        };
+        let child_source = entry.path();
+        let child_destination = destination.join(entry.file_name());
+
+        let child = if file_type.is_dir() || file_type.is_file() {
+            match entry.metadata() {
+                Ok(meta) if file_type.is_dir() => Child::Dir {
+                    source: child_source,
+                    destination: child_destination,
+                    meta,
+                },
+                Ok(meta) => Child::File {
+                    source: child_source,
+                    destination: child_destination,
+                    identity: FileIdentity::of(&meta),
+                },
+                Err(error) => Child::Failed(format!(
+                    "cannot stat '{}': {}",
+                    child_source.display(),
+                    error
+                )),
+            }
+        } else if file_type.is_symlink() {
+            Child::Symlink {
+                source: child_source,
+                destination: child_destination,
+            }
+        } else {
+            Child::Failed(format!(
+                "cannot move '{}': unsupported file type",
+                child_source.display()
+            ))
+        };
+        children.push(child);
     }
-    let workers = threads.min(items.len()).max(1);
-    let next = AtomicUsize::new(0);
-    let collected = Mutex::new(Vec::with_capacity(items.len()));
+
+    Ok(children)
+}
+
+const BATCH_SIZE: usize = 32;
+
+type JobOrder = (usize, usize);
+
+struct Batch<T> {
+    chunk_threads: usize,
+    jobs: Vec<(JobOrder, T)>,
+}
+
+#[derive(Default)]
+struct ProgressState {
+    outstanding: usize,
+    aborted: bool,
+}
+
+#[derive(Default)]
+struct Progress {
+    state: Mutex<ProgressState>,
+    idle: Condvar,
+}
+
+impl Progress {
+    fn state(&self) -> MutexGuard<'_, ProgressState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn begin(&self, count: usize) {
+        self.state().outstanding += count;
+    }
+
+    fn complete(&self, count: usize) {
+        let mut state = self.state();
+        state.outstanding = state.outstanding.saturating_sub(count);
+        if state.outstanding == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    fn abort(&self) {
+        self.state().aborted = true;
+        self.idle.notify_all();
+    }
+
+    fn aborted(&self) -> bool {
+        self.state().aborted
+    }
+
+    fn wait_idle(&self) -> bool {
+        let mut state = self.state();
+        while state.outstanding > 0 && !state.aborted {
+            state = self
+                .idle
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        !state.aborted
+    }
+}
+
+struct JobQueue<T> {
+    receiver: Mutex<Option<Receiver<Batch<T>>>>,
+    progress: Progress,
+}
+
+impl<T> JobQueue<T> {
+    fn next(&self) -> Option<Batch<T>> {
+        let receiver = self.receiver.lock().unwrap_or_else(PoisonError::into_inner);
+        receiver.as_ref()?.recv().ok()
+    }
+
+    fn close(&self) {
+        self.progress.abort();
+        let receiver = self
+            .receiver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(receiver);
+    }
+}
+
+struct CloseOnPanic<'a, T>(&'a JobQueue<T>);
+
+impl<T> Drop for CloseOnPanic<'_, T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.close();
+        }
+    }
+}
+
+type JobHandler<'env, T, E> = &'env (dyn Fn(&T, usize) -> Result<(), E> + Sync);
+
+struct Pipeline<'scope, 'env, T, E> {
+    scope: &'scope Scope<'scope, 'env>,
+    queue: &'env JobQueue<T>,
+    handler: JobHandler<'env, T, E>,
+    sender: SyncSender<Batch<T>>,
+    pending: Vec<(JobOrder, T)>,
+    workers: Vec<ScopedJoinHandle<'scope, Vec<(JobOrder, E)>>>,
+    threads: usize,
+}
+
+impl<'scope, 'env, T: Send + 'env, E: Send + 'env> Pipeline<'scope, 'env, T, E> {
+    fn submit(&mut self, order: JobOrder, job: T) -> bool {
+        self.pending.push((order, job));
+        if self.pending.len() >= BATCH_SIZE {
+            self.flush(1)
+        } else {
+            !self.queue.progress.aborted()
+        }
+    }
+
+    fn drain(&mut self) -> bool {
+        self.flush(1) && self.queue.progress.wait_idle()
+    }
+
+    fn flush(&mut self, chunk_threads: usize) -> bool {
+        if self.queue.progress.aborted() {
+            self.pending.clear();
+            return false;
+        }
+        if self.pending.is_empty() {
+            return true;
+        }
+        let jobs = std::mem::replace(&mut self.pending, Vec::with_capacity(BATCH_SIZE));
+        let count = jobs.len();
+        if self.workers.len() < self.threads {
+            let queue = self.queue;
+            let handler = self.handler;
+            self.workers
+                .push(self.scope.spawn(move || run_worker(queue, handler)));
+        }
+        self.queue.progress.begin(count);
+        if self
+            .sender
+            .send(Batch {
+                chunk_threads,
+                jobs,
+            })
+            .is_err()
+        {
+            self.queue.progress.abort();
+            return false;
+        }
+        true
+    }
+
+    fn finish(mut self, chunk_threads: usize) -> Vec<(JobOrder, E)> {
+        self.flush(chunk_threads);
+        let Self {
+            sender, workers, ..
+        } = self;
+        drop(sender);
+
+        let mut errors = Vec::new();
+        let mut panic = None;
+        for worker in workers {
+            match worker.join() {
+                Ok(found) => errors.extend(found),
+                Err(payload) => {
+                    panic.get_or_insert(payload);
+                }
+            }
+        }
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
+        errors.sort_by_key(|(order, _)| *order);
+        errors
+    }
+}
+
+fn run_worker<T, E>(queue: &JobQueue<T>, handler: JobHandler<'_, T, E>) -> Vec<(JobOrder, E)> {
+    let _close = CloseOnPanic(queue);
+    let mut errors = Vec::new();
+    while let Some(batch) = queue.next() {
+        for (order, job) in &batch.jobs {
+            if let Err(error) = handler(job, batch.chunk_threads) {
+                errors.push((*order, error));
+            }
+        }
+        queue.progress.complete(batch.jobs.len());
+    }
+    errors
+}
+
+fn run_pipeline<T, E, O, W>(
+    threads: usize,
+    handler: &(dyn Fn(&T, usize) -> Result<(), E> + Sync),
+    walk: W,
+) -> (O, Vec<(JobOrder, E)>)
+where
+    T: Send,
+    E: Send,
+    W: FnOnce(&mut Pipeline<'_, '_, T, E>) -> (O, usize),
+{
+    let threads = threads.max(1);
+    let (sender, receiver) = mpsc::sync_channel(2 * threads);
+    let queue = JobQueue {
+        receiver: Mutex::new(Some(receiver)),
+        progress: Progress::default(),
+    };
 
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= items.len() {
-                        break;
-                    }
-                    let result = handler(&items[index]);
-                    collected.lock().unwrap().push((index, result));
-                }
-            });
-        }
-    });
-
-    let mut results = collected.into_inner().unwrap();
-    results.sort_by_key(|(index, _)| *index);
-    results
+        let mut pipeline = Pipeline {
+            scope,
+            queue: &queue,
+            handler,
+            sender,
+            pending: Vec::with_capacity(BATCH_SIZE),
+            workers: Vec::new(),
+            threads,
+        };
+        let (output, chunk_threads) = walk(&mut pipeline);
+        (output, pipeline.finish(chunk_threads))
+    })
 }
 
 #[cfg(test)]
@@ -1203,5 +1484,98 @@ mod tests {
         assert!(!first.exists());
         assert!(!second.exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pipeline_runs_every_job_and_sorts_errors() {
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let handler = |job: &usize, _chunk_threads: usize| {
+            done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if job.is_multiple_of(7) {
+                Err(*job)
+            } else {
+                Ok(())
+            }
+        };
+        let (drained, errors) = run_pipeline(4, &handler, |pipeline| {
+            for job in 0..5_000 {
+                assert!(pipeline.submit((job, job), job));
+            }
+            assert!(pipeline.drain());
+            let drained = done.load(std::sync::atomic::Ordering::SeqCst);
+            for job in 5_000..10_000 {
+                assert!(pipeline.submit((job, job), job));
+            }
+            (drained, 1)
+        });
+        assert_eq!(drained, 5_000);
+        assert_eq!(done.into_inner(), 10_000);
+        let failed: Vec<usize> = errors.iter().map(|(_, job)| *job).collect();
+        let expected: Vec<usize> = (0..10_000usize)
+            .filter(|job| job.is_multiple_of(7))
+            .collect();
+        assert_eq!(failed, expected);
+    }
+
+    #[test]
+    fn pipeline_orders_errors_by_group_then_sequence() {
+        let handler = |job: &usize, _chunk_threads: usize| Err::<(), usize>(*job);
+        let ((), errors) = run_pipeline(3, &handler, |pipeline| {
+            pipeline.submit((0, 0), 0);
+            pipeline.submit((1, 1), 1);
+            pipeline.submit((0, 2), 2);
+            ((), 1)
+        });
+        let order: Vec<usize> = errors.iter().map(|(_, job)| *job).collect();
+        assert_eq!(order, vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn pipeline_passes_final_chunk_threads() {
+        let seen = Mutex::new(Vec::new());
+        let handler = |_job: &usize, chunk_threads: usize| {
+            seen.lock().unwrap().push(chunk_threads);
+            Ok::<(), ()>(())
+        };
+        run_pipeline(4, &handler, |pipeline| {
+            pipeline.submit((0, 0), 0);
+            ((), 4)
+        });
+        assert_eq!(seen.into_inner().unwrap(), vec![4]);
+    }
+
+    #[test]
+    fn pipeline_propagates_worker_panic_without_hanging() {
+        for threads in [1, 2, 8] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let handler = |job: &usize, _chunk_threads: usize| {
+                    assert_ne!(*job, 40, "worker failure");
+                    Ok::<(), ()>(())
+                };
+                run_pipeline(threads, &handler, |pipeline| {
+                    for job in 0..1_000_000 {
+                        if !pipeline.submit((job, job), job) {
+                            break;
+                        }
+                        if job % 1_000 == 999 && !pipeline.drain() {
+                            break;
+                        }
+                    }
+                    ((), 1)
+                })
+            }));
+            assert!(
+                result.is_err(),
+                "panic was swallowed with {threads} threads"
+            );
+        }
+    }
+
+    #[test]
+    fn pipeline_without_jobs_spawns_nothing() {
+        let handler = |_job: &usize, _chunk_threads: usize| Err::<(), ()>(());
+        let (output, errors) = run_pipeline(8, &handler, |_pipeline| (7, 1));
+        assert_eq!(output, 7);
+        assert!(errors.is_empty());
     }
 }

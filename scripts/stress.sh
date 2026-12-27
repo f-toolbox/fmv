@@ -4,6 +4,7 @@ set -euo pipefail
 FMV=${FMV:-}
 FILES=${FILES:-2000}
 CYCLES=${CYCLES:-3}
+DEPTH=${DEPTH:-300}
 SRC=${SRC:-$HOME/.cache/fmv-stress/src}
 DST=${DST:-${TMPDIR:-/tmp}/fmv-stress/dst}
 
@@ -16,6 +17,10 @@ if [[ -z "$FMV" ]]; then
 fi
 if ((FILES < 1 || CYCLES < 1)); then
   echo "error: FILES and CYCLES must be positive" >&2
+  exit 1
+fi
+if ((DEPTH < 0)); then
+  echo "error: DEPTH must be zero or greater" >&2
   exit 1
 fi
 
@@ -45,6 +50,15 @@ ln "$SRC/tree/d0/f0" "$SRC/tree/d0/hard"
 ln -s d0/f0 "$SRC/tree/link"
 
 expected_files=$((FILES + 1))
+if ((DEPTH > 0)); then
+  deep="$SRC/tree/deep"
+  for ((level = 0; level < DEPTH; level++)); do
+    deep="$deep/d"
+  done
+  mkdir -p "$deep"
+  printf 'bottom\n' >"$deep/leaf"
+  expected_files=$((expected_files + 1))
+fi
 
 # Keep the process honest: no unbounded memory or descriptor growth.
 ulimit -n 256
@@ -79,4 +93,4 @@ for ((cycle = 1; cycle <= CYCLES; cycle++)); do
   echo "cycle $cycle/$CYCLES ok" >&2
 done
 
-echo "stress test passed: $CYCLES cycles, $FILES files, cross-device" >&2
+echo "stress test passed: $CYCLES cycles, $FILES files, depth $DEPTH, cross-device" >&2

@@ -41,13 +41,24 @@ prepare_images() {
   mkfs.btrfs -q -f "$IMG_BTRFS" >/dev/null
 }
 
+mount_loop() {
+  local image=$1 dir=$2 attempt
+  for ((attempt = 1; attempt < 5; attempt++)); do
+    if sudo mount -o loop "$image" "$dir" 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  sudo mount -o loop "$image" "$dir"
+}
+
 mount_fs() {
   local fs=$1 dir=$2
   mkdir -p "$dir"
   case "$fs" in
     tmpfs) sudo mount -t tmpfs -o size=512m tmpfs "$dir" ;;
-    ext4) sudo mount -o loop "$IMG_EXT4" "$dir" ;;
-    btrfs) sudo mount -o loop "$IMG_BTRFS" "$dir" ;;
+    ext4) mount_loop "$IMG_EXT4" "$dir" ;;
+    btrfs) mount_loop "$IMG_BTRFS" "$dir" ;;
     *) echo "unknown fs: $fs" >&2; exit 1 ;;
   esac
   MOUNTS+=("$dir")

@@ -25,6 +25,14 @@
       "mv_ms": 48.3,
       "fmv_ms": 26.4,
       "speedup": 1.83
+    },
+    "cross_fs_tree_1000x100": {
+      "mv_ms": 3398,
+      "fmv_ms": 3764,
+      "speedup": 0.9,
+      "mv_max_rss_mib": 4.1,
+      "fmv_max_rss_mib": 4.1,
+      "note": "2026-12-27, Linux 7.3.9, LARGE_TREE_DIRS=1000, background load average 6-8, stddev mv 648 ms / fmv 261 ms; destination-bound on btrfs. fmv 0.4.3 before streaming: 3768 ms, 64.1 MiB max RSS in the same session"
     }
   }
 }
